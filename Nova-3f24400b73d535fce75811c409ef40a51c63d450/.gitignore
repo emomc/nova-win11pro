@@ -1,0 +1,39 @@
+# Windows ADK / WinPE build artefacts
+*.wim
+*.vhd
+*.vhdx
+*.iso
+*.esd
+mount/
+
+# Nova workspace
+C:\Nova\
+
+# Logs generated during imaging
+*.log
+
+# Deployment status (written at runtime)
+Nova-Status.json
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Node / Cloudflare Worker (oauth-proxy)
+node_modules/
+dist/
+.wrangler/
+
+# Playwright
+test-results/
+playwright-report/
+
+# IDE
+.vscode/
+.idea/
+*.suo
+*.user

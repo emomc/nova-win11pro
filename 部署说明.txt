@@ -1,0 +1,62 @@
+Windows 11 26H2 专业版部署准备
+
+本机配置
+
+  镜像为微软 Windows 11 26H2 x64 简体中文零售版 ESD，专业版为索引 7。
+  Samsung 约 1 TB 为当前 Windows 系统盘。准备包和镜像保存在独立的 ZHITAI 2 TB 数据盘。
+  启动进入 WinPE 后会按 GPT 磁盘标识和容量识别 Samsung 盘，按 MBR 签名和容量识别数据盘。
+  存储和网络驱动来自本机驱动存储，包含 Intel RST VMD、Intel AX211 Wi-Fi 和 Realtek 有线网卡。
+
+从管理员 Windows PowerShell 检查
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Start-Nova.ps1" -Mode Check
+
+  在准备包文件夹运行以上命令。执行策略参数只作用于该进程。
+  检查会列出系统盘、数据盘、镜像和启动文件状态。
+  后台准备进度写入 Progress 文件夹。Windows-image-completion.log 记录系统镜像，
+  Nova-boot-final.log 记录 Nova 底包下载和本机启动镜像构建。
+  如果镜像传输中断，传输进程退出后可运行下方命令继续。它会检查大小、SHA-256 和专业版索引。
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Get-Win11Media.ps1"
+
+构建和启动
+
+  Build 只构建本机 WinPE。它使用微软 ADK 与 WinPE 组件，或者经发布哈希核验的 Nova 启动底包。
+  本机 WinPE 调用固定提交中的 Nova 磁盘和引导模块部署原版镜像。
+  进入 WinPE 时会先加载准备好的存储和网络驱动，再核对物理盘。
+  Boot.json 出现后，Check 会报告启动文件已构建。先确认镜像检查也通过。
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Start-Nova.ps1" -Mode Build
+
+  如果 Nova 启动底包传输中断，可以在传输进程退出后运行下方命令继续并构建。
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Get-NovaBootBase.ps1"
+
+  备份 Samsung 系统盘内要保留的资料后，再运行 Arm。它备份引导配置，并在输入 ARM-NOVA 后安排一次性启动。
+  下次重启进入 WinPE 后请查看显示的硬盘信息。只有再输入 ERASE-SAMSUNG 才会清除 Samsung 盘全部分区。
+  清除的范围包含原 C 盘和同一块 Samsung 盘上的恢复分区。
+  在清盘确认处取消后，可运行 wpeutil reboot 返回原 Windows。
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Start-Nova.ps1" -Mode Arm
+
+离线首次开机
+
+  WinPE 启动文件、专业版镜像和本机驱动均保存在 D 盘，重装时保持数据盘连接。
+  在 WinPE 核对 Samsung 为目标盘后，输入 ERASE-SAMSUNG，程序会提示设置 LocalUser 的密码。
+  输入两遍相同密码，使用 8 到 127 个无空格的英文字符、数字或符号。输入时字符不会显示。
+  程序会将用于离线首次设置的应答文件写入新 Windows 分区。安装后使用 LocalUser 和刚设置的密码登录。
+
+激活
+
+  检查时本机的 Windows 11 专业版未激活，状态码为 0xC004F034。
+  固件内置 OEM 密钥属于 Windows 家庭中文版。
+  如本机已有专业版数字许可证，同一硬件重装专业版后联网可恢复激活。
+  如有有效的专业版密钥，可以在“设置 → 系统 → 激活”输入。可转移的零售许可证需符合许可证条款。
+  如使用随机器附带的 OEM 激活，需安装匹配的家庭中文版。
+
+来源
+
+  Nova 源码 https://github.com/araduti/Nova/commit/3f24400b73d535fce75811c409ef40a51c63d450
+  镜像目录 https://github.com/OSDeploy/OSD/blob/master/core/operatingsystems/26300.9711.261011-1601.xml
+  微软首次设置文档 https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/automate-oobe
+  微软激活帮助 https://support.microsoft.com/zh-cn/windows/activation/activate-windows

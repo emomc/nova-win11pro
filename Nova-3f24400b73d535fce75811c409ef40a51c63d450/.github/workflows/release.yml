@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Editor tests
+        run: npm test
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Install OAuth proxy dependencies
+        working-directory: oauth-proxy
+        run: npm ci
+
+      - name: Run OAuth proxy tests
+        working-directory: oauth-proxy
+        run: npm test
+
+      - name: Install Pester
+        shell: pwsh
+        run: Install-Module -Name Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser -SkipPublisherCheck
+
+      - name: Run Pester tests
+        shell: pwsh
+        run: |
+          Import-Module Pester -RequiredVersion 5.7.1
+          $config = New-PesterConfiguration
+          $config.Run.Path = './tests/powershell'
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config
+
+  check-signing:
+    name: Check Signing Availability
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      available: ${{ steps.check.outputs.available }}
+    steps:
+      - id: check
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          if [ -n "$AZURE_TENANT_ID" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  sign-scripts:
+    name: Sign PowerShell Scripts
+    if: needs.check-signing.outputs.available == 'true'
+    needs: [check-signing, test]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install TrustedSigning module
+        shell: pwsh
+        run: |
+          Install-Module -Name TrustedSigning -RequiredVersion 0.5.8 -Force -Scope CurrentUser -Repository PSGallery
+
+      - name: Sign PowerShell scripts and modules
+        shell: pwsh
+        env:
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT_NAME }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
+        run: |
+          $scripts = Get-ChildItem -Path . -Include '*.ps1','*.psm1','*.psd1' -Recurse |
+            Where-Object { $_.FullName -notmatch '[/\\](tests|\.github)[/\\]' }
+
+          Write-Host "Found $($scripts.Count) production script(s). Checking signatures..."
+          $signed = 0
+          $skipped = 0
+          foreach ($file in $scripts) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -eq 'Valid') {
+              Write-Host "Skipping (already signed): $($file.FullName)"
+              $skipped++
+              continue
+            }
+
+            Write-Host "Signing: $($file.FullName) (status: $($sig.Status))"
+
+            # Strip existing signature block before re-signing to prevent
+            # Invoke-TrustedSigning bug that corrupts the last byte of file content
+            $lines = Get-Content -LiteralPath $file.FullName
+            $sigLine = $lines | Select-String -Pattern '^# SIG # Begin signature block$' | Select-Object -First 1
+            if ($sigLine) {
+              $contentLines = $lines[0..($sigLine.LineNumber - 2)]
+              while ($contentLines.Count -gt 0 -and $contentLines[-1].Trim() -eq '') {
+                $contentLines = $contentLines[0..($contentLines.Count - 2)]
+              }
+              $rawBytes = [System.IO.File]::ReadAllBytes($file.FullName)
+              $hasBom = $rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF
+              $enc = if ($hasBom) { [System.Text.UTF8Encoding]::new($true) } else { [System.Text.UTF8Encoding]::new($false) }
+              [System.IO.File]::WriteAllText($file.FullName, (($contentLines -join "`n") + "`n"), $enc)
+              Write-Host "  Stripped old signature from: $($file.Name)"
+            }
+
+            Invoke-TrustedSigning `
+              -Endpoint $env:TRUSTED_SIGNING_ENDPOINT `
+              -CodeSigningAccountName $env:TRUSTED_SIGNING_ACCOUNT `
+              -CertificateProfileName $env:TRUSTED_SIGNING_PROFILE `
+              -Files $file.FullName `
+              -FileDigest SHA256 `
+              -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
+              -TimestampDigest SHA256
+
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -ne 'Valid') {
+              Write-Error "Signature verification failed for $($file.FullName): $($sig.Status)"
+              exit 1
+            }
+            Write-Host "  Signature valid ($($sig.SignerCertificate.Subject))"
+            $signed++
+          }
+          Write-Host "`nDone. Signed: $signed, Skipped (already valid): $skipped, Total: $($scripts.Count)"
+
+      - name: Regenerate hashes for signed files
+        shell: pwsh
+        run: .github/scripts/Regenerate-Hashes.ps1 -Force
+
+      - name: Validate hashes after signing
+        shell: pwsh
+        run: .github/scripts/Validate-Hashes.ps1
+
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-scripts
+          path: |
+            src/scripts/
+            src/modules/
+            resources/autopilot/
+            config/hashes.json
+
+  create-release:
+    name: Create GitHub Release
+    needs: sign-scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download signed scripts
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-scripts
+          path: signed/
+
+      - name: Package signed scripts
+        run: |
+          cd signed
+          zip -r ../nova-signed-scripts.zip .
+
+      - name: Extract release notes
+        id: notes
+        run: |
+          # Extract the first version section from CHANGELOG.md
+          awk '/^## \[/{if(found) exit; found=1; next} found' docs/CHANGELOG.md > /tmp/release-notes.md
+          echo "Release notes extracted"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: /tmp/release-notes.md
+          generate_release_notes: false
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: nova-signed-scripts.zip
